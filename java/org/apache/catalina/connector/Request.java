@@ -410,6 +410,14 @@ public class Request implements HttpServletRequest {
 
     private HttpServletRequest applicationRequest = null;
 
+    /**
+     * The maximum number of locales permitted for a request. The Accept-Language header value is untrusted input
+     * bounded only by the maximum header size so the number of locales is bounded by default to limit the
+     * per-request processing and the number of distinct locales exposed to web applications and internal components.
+     * A value of less than zero means no limit.
+     */
+    private int maxLocaleCount = -1;
+
 
     // --------------------------------------------------------- Public Methods
 
@@ -2315,8 +2323,17 @@ public class Request implements HttpServletRequest {
             return false;
         }
 
+        // Check for a role alias defined in a <security-role-ref> element
+        Wrapper wrapper = getWrapper();
+        if (wrapper != null) {
+            String realRole = wrapper.findSecurityReference(role);
+            if (realRole != null) {
+                return realm.hasRole(wrapper, userPrincipal, realRole);
+            }
+        }
+
         // Check for a role defined directly as a <security-role>
-        return realm.hasRole(getWrapper(), userPrincipal, role);
+        return realm.hasRole(wrapper, userPrincipal, role);
     }
 
 
@@ -2584,26 +2601,27 @@ public class Request implements HttpServletRequest {
             }
 
             parts = new ArrayList<>();
+            List<FileItem> items = null;
             try {
-                List<FileItem> items = upload.parseRequest(new ServletRequestContext(this));
+                items = upload.parseRequest(new ServletRequestContext(this));
                 int maxPostSize = getConnector().getMaxPostSize();
-                int postSize = 0;
+                long postSize = 0;
                 Charset charset = getCharset();
                 for (FileItem item : items) {
                     ApplicationPart part = new ApplicationPart(item, location);
-                    parts.add(part);
                     if (part.getSubmittedFileName() == null) {
                         String name = part.getName();
                         if (maxPostSize >= 0) {
                             // Have to calculate equivalent size. Not completely
                             // accurate but close enough.
-                            postSize += name.getBytes(charset).length;
+                            // Name
+                            postSize = Math.addExact(postSize, name.getBytes(charset).length);
                             // Equals sign
-                            postSize++;
+                            postSize = Math.addExact(postSize, 1);
                             // Value length
-                            postSize += part.getSize();
+                            postSize = Math.addExact(postSize, part.getSize());
                             // Value separator
-                            postSize++;
+                            postSize = Math.addExact(postSize, 1);
                             if (postSize > maxPostSize) {
                                 parameters.setParseFailedReason(FailReason.POST_TOO_LARGE);
                                 throw new IllegalStateException(sm.getString("coyoteRequest.maxPostSizeExceeded"));
@@ -2617,6 +2635,7 @@ public class Request implements HttpServletRequest {
                         }
                         parameters.addParameter(name, value);
                     }
+                    parts.add(part);
                 }
 
                 success = true;
@@ -2634,6 +2653,24 @@ public class Request implements HttpServletRequest {
                 // addParameters() will set parseFailedReason
                 checkSwallowInput();
                 partsParseException = e;
+            } finally {
+                /*
+                 * GC will delete any temporary copies of uploaded files left in the work directory but if we know that the
+                 * upload has failed then explicitly clean up now.
+                 */
+                if (!success) {
+                    parts.clear();
+                    if (items != null) {
+                        for (FileItem item : items) {
+                            try {
+                                item.delete();
+                            } catch (Throwable t) {
+                                ExceptionUtils.handleThrowable(t);
+                                log.warn(sm.getString("request.partCleanup.failed"), t);
+                            }
+                        }
+                    }
+                }
             }
         } finally {
             // This might look odd but is correct. setParseFailedReason() only
@@ -3077,6 +3114,16 @@ public class Request implements HttpServletRequest {
 
         localesParsed = true;
 
+        // Read the limit here rather than in the constructor / recycle() so
+        // that a Request created with a Connector that is not yet fully
+        // configured (or not yet replayed, in the case of test mocks) is not
+        // queried before it is needed.
+        if (connector != null) {
+            maxLocaleCount = connector.getMaxLocaleCount();
+        } else {
+            maxLocaleCount = -1;
+        }
+
         // Store the accumulated languages that have been requested in
         // a local collection, sorted by the quality value (so we can
         // add Locales in descending order). The values will be ArrayLists
@@ -3094,6 +3141,10 @@ public class Request implements HttpServletRequest {
         // negating the Double value when creating the key)
         for (ArrayList<Locale> list : locales.values()) {
             for (Locale locale : list) {
+                if (maxLocaleCount > -1 && this.locales.size() >= maxLocaleCount) {
+                    log.info(sm.getString("coyoteRequest.tooManyLocales", Integer.valueOf(maxLocaleCount)));
+                    return;
+                }
                 addLocale(locale);
             }
         }
@@ -3108,9 +3159,26 @@ public class Request implements HttpServletRequest {
      */
     protected void parseLocalesHeader(String value, TreeMap<Double,ArrayList<Locale>> locales) {
 
+        // Determine how many more entries are of interest. One more than the
+        // maximum is parsed so that a header that exceeds the limit is
+        // detected and logged when the locales are processed. Parsing no
+        // further entries once the limit is reached avoids creating Locale
+        // objects for entries that can never be used.
+        int maxElements = -1;
+        if (maxLocaleCount > -1) {
+            int current = 0;
+            for (ArrayList<Locale> list : locales.values()) {
+                current += list.size();
+            }
+            maxElements = maxLocaleCount + 1 - current;
+            if (maxElements < 1) {
+                return;
+            }
+        }
+
         List<AcceptLanguage> acceptLanguages;
         try {
-            acceptLanguages = AcceptLanguage.parse(new StringReader(value));
+            acceptLanguages = AcceptLanguage.parse(new StringReader(value), maxElements);
         } catch (IOException e) {
             // Mal-formed headers are ignore. Do the same in the unlikely event
             // of an IOException.
